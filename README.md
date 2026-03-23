@@ -1,6 +1,6 @@
-# Differential Gene Expression Analysis (Mini-project)
+# Differential Gene Expression Analysis using DESeq2 (Mini-project)
 
-## Author: Kazibwe George <gkazibwe@gmail.com>
+## Author: Kazibwe George, REG NO. 2025/HD07/2595U <gkazibwe@gmail.com>
 
 ## Study Title: RNA-Seq of CD4+ T cells treated with AS1842856 or DMSO
 
