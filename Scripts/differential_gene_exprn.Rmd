@@ -1,0 +1,317 @@
+---
+title: "Differential Gene Expression Analysis: GSE129522 (12h Timepoint)"
+author: "Kazibwe George (2025/HD07/25965U)"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    toc: true
+    number_sections: true
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+# Global chunk options: Show code but hide warnings/messages for a clean report
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, 
+                      fig.align = "center")
+```
+## 1. Dataset Overview
+**Study Title:** RNA-Seq of CD4+ T cells treated with AS1842856 or DMSO
+
+**GEO Accession:** GSE129522
+
+**Organism:** Homo sapiens
+
+**Experimental Design:** This study investigates the role of the transcription factor FOXO1 in HIV latency. Primary CD4+ T cells were isolated from 3 independent donors. Cells were treated with either AS1842856 (a FOXO1 inhibitor) or DMSO (vehicle control).
+
+**Scope of Analysis:** This report focuses exclusively on the 12-hour timepoint to capture the early transcriptional response to FOXO1 inhibition. The 48h dataset is excluded from this specific analysis.
+
+**Load Libraries**
+```{r libraries}
+library(DESeq2)          # Differential expression statistics
+library(GEOquery)        # Download GEO data
+library(tidyverse)       # Data manipulation tools
+library(readxl)          # Read Excel files
+library(stringr)         # Process text strings
+library(apeglm)          # Shrink fold changes
+library(EnhancedVolcano) # Plot volcano figures
+library(pheatmap)        # Draw clustered heatmaps
+library(clusterProfiler) # Pathway enrichment analysis
+library(org.Hs.eg.db)    # Human gene annotations
+library(knitr)           # Generate report documents
+```
+
+## 2. Data Preprocessing
+**Metadata Acquisition and Cleaning**  
+I retrieved metadata from GEO and filtered it to include only the 12h samples. I defined the experimental conditions (Control vs. Treated) and donor IDs.
+
+```{r preprocessing}
+# 1. Get Metadata
+gse <- getGEO("GSE129522", GSEMatrix = TRUE)
+metadata <- pData(phenoData(gse[[1]]))
+
+# 2. Clean Metadata
+metadata_clean <- metadata %>%
+  dplyr::select(title, geo_accession) %>%
+  dplyr::mutate(
+    # Check for "AS1842856" OR "1uM" to identify treated samples
+    condition = ifelse(grepl("AS1842856|1uM", title, ignore.case=TRUE), 
+                       "Treated", "Control"),
+    
+    # Extract donor ID
+    donor = str_extract(title, "Donor\\s*[0-9]+"),
+    
+    # Extract timepoint
+    time = ifelse(grepl("12h", title), "12h", "48h")
+  )
+
+# Set factors (Control is reference)
+metadata_clean$condition <- factor(metadata_clean$condition, 
+                                   levels = c("Control", "Treated"))
+metadata_clean$donor <- factor(metadata_clean$donor)
+
+# Filter for 12h only
+metadata_12h <- metadata_clean %>% filter(time == "12h")
+
+# Display Sample Summary
+
+kable(metadata_12h %>% dplyr::select(title, donor, condition), 
+      caption = "Sample Metadata (12h Subset)")
+```
+
+**Count Matrix Generation**  
+Raw counts were loaded from the supplementary Excel file. Duplicate gene symbols were aggregated by summation.
+
+```{r count_matrix}
+# 1. Load Data
+data_12h <- read_excel("GSE129522_RNA-Seq-AS1842856vsDMSO-12h.xls")
+raw_counts_12h <- as.data.frame(data_12h)
+
+# 2. Rename first column
+colnames(raw_counts_12h)[1] <- "gene_id"
+
+# 3. FIX: Aggregate duplicate genes
+# Sum counts for genes appearing multiple times
+raw_counts_12h <- raw_counts_12h %>%
+  group_by(gene_id) %>%
+  summarise(across(everything(), sum)) %>%
+  ungroup()
+
+# 4. Set Row Names
+raw_counts_12h <- as.data.frame(raw_counts_12h)
+rownames(raw_counts_12h) <- raw_counts_12h$gene_id
+raw_counts_12h <- raw_counts_12h[, -1] # Remove gene_id column
+
+# 5. Round to integers
+raw_counts_12h <- round(raw_counts_12h)
+```
+
+**Alignment of Metadata and Counts**  
+I verified that the columns of the count matrix matched the rows of the metadata using a custom key (Donor + Treatment).
+
+```{r alignment}
+# Custom Key Function
+get_key <- function(text_vector) {
+  donor_num <- str_extract(text_vector, "(?<=Donor\\s?)[0-9]+")
+  treatment <- ifelse(grepl("AS1842856|1uM", text_vector, ignore.case=TRUE), 
+                      "Treated", "Control")
+  return(paste0("Donor", donor_num, "_", treatment))
+}
+
+# Generate Keys
+meta_keys <- get_key(metadata_12h$title)
+count_keys <- get_key(colnames(raw_counts_12h))
+
+# Reorder Metadata
+if (all(count_keys %in% meta_keys)) {
+  metadata_12h_ordered <- metadata_12h[match(count_keys, meta_keys), ]
+  rownames(metadata_12h_ordered) <- colnames(raw_counts_12h)
+  print("Alignment Successful!")
+} else {
+  stop("Keys do not match.")
+}
+```
+
+## 3. Differential Expression Analysis
+**Statistical Model**  
+I used **DESeq2** with a paired design: ~ donor + condition. This design controls for donor-specific baseline expression, allowing us to isolate the effect of the treatment.
+
+```{r DESeq_analysis}
+# Create DESeqDataSet
+dds_12h <- DESeqDataSetFromMatrix(countData = raw_counts_12h,
+                                  colData = metadata_12h_ordered,
+                                  design = ~ donor + condition)
+
+# Run Analysis
+dds_12h <- DESeq(dds_12h)
+
+# Extract Results (Treated vs Control)
+res_12h <- results(dds_12h, contrast = c("condition", "Treated", "Control"))
+
+# Shrink LFC for visualization (apeglm method)
+res_LFC <- lfcShrink(dds_12h, coef="condition_Treated_vs_Control", 
+                     type="apeglm")
+
+# Filter Significant Genes
+sig_genes <- as.data.frame(res_12h) %>%
+  filter(padj < 0.05 & abs(log2FoldChange) > 1) %>%
+  arrange(padj)
+```
+
+**Top Differentially Expressed Genes (DEGs)**  
+Below are the top upregulated and downregulated genes (padj < 0.05, |Log2FC| > 1).
+
+```{r DEGs}
+# Top 5 Upregulated
+top_up <- head(sig_genes %>% filter(log2FoldChange > 0), 5)
+kable(top_up[,c("log2FoldChange", "pvalue", "padj")], 
+      caption = "Top 5 Upregulated Genes")
+
+# Top 5 Downregulated
+top_down <- head(sig_genes %>% filter(log2FoldChange < 0), 5)
+kable(top_down[,c("log2FoldChange", "pvalue", "padj")], 
+      caption = "Top 5 Downregulated Genes")
+```
+
+## 4. Visualization
+**A. MA Plot**  
+This was used to visualize the relationship between mean expression and log fold change. The "shrinkage" removes noise from low-count genes.
+
+```{r MA_plot}
+plotMA(res_LFC, ylim=c(-5,5), main="MA Plot (Shrunken LFC)")
+```
+
+**B. Volcano Plot**  
+This was for visualizing global changes. Highly significant genes with large fold changes appear at the top left/right.
+
+```{r volcano_plot}
+EnhancedVolcano(res_12h,
+                lab = rownames(res_12h),
+                x = 'log2FoldChange',
+                y = 'padj',
+                title = 'Volcano Plot: AS1842856 vs DMSO (12h)',
+                subtitle = 'Differential Expression Analysis',
+                pCutoff = 0.05,
+                FCcutoff = 1.0,
+                pointSize = 3.0,
+                labSize = 4.0,
+                colAlpha = 1,
+                legendPosition = 'right')
+```
+
+**C. Principal component analysis**  
+This helps to visualize how samples group together by Treatment and Donor.
+
+```{r PCA}
+# Principal Component Analysis (PCA)
+# Transform counts for data visualization (removes dependence of variance on mean)
+vsd_12h <- vst(dds_12h, blind=FALSE)
+
+# Calculate PCA data
+pcaData <- plotPCA(vsd_12h, intgroup=c("condition", "donor"), returnData=TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+# Plot using ggplot2
+ggplot(pcaData, aes(PC1, PC2, color=condition, shape=donor)) +
+  geom_point(size=4) +
+  xlab(paste0("PC1: ", percentVar[1], "% variance")) +
+  ylab(paste0("PC2: ", percentVar[2], "% variance")) + 
+  ggtitle("PCA Plot: 12h Samples") +
+  theme_bw() +
+  scale_color_manual(values=c("Control"="#999999", "Treated"="#E69F00"))
+```
+
+**D. Heatmap**  
+The heatmap was used to visualize expression patterns of the top 20 DEGs across samples. Z-scores were used to highlight relative differences.
+
+```{r heatmap}
+# Top 20 Genes
+top20_genes <- rownames(head(sig_genes, 20))
+
+# VST Normalization
+vsd <- vst(dds_12h, blind = FALSE)
+mat <- assay(vsd)[top20_genes, ]
+
+# Scale Rows (Z-score)
+mat_scaled <- t(scale(t(mat)))
+
+# Annotations
+df_anno <- as.data.frame(colData(dds_12h)[, c("condition", "donor")])
+
+pheatmap(mat_scaled, 
+         annotation_col = df_anno, 
+         show_rownames = TRUE, 
+         main = "Top 20 DEGs (Z-Score)",
+         cluster_cols = TRUE)
+```
+
+## 5. Functional Enrichment Analysis
+I performed Gene Ontology (GO) enrichment for Biological Processes (BP) to understand the functional implications of the DEGs.
+
+```{r GO}
+# 1. Prepare Gene List
+genes_to_test <- rownames(sig_genes)
+entrez_ids <- bitr(genes_to_test, 
+                   fromType="SYMBOL", 
+                   toType="ENTREZID", 
+                   OrgDb="org.Hs.eg.db")
+
+# 2. Run GO Enrichment
+ego <- enrichGO(gene          = entrez_ids$ENTREZID,
+                OrgDb         = org.Hs.eg.db,
+                ont           = "BP",
+                pAdjustMethod = "BH",
+                pvalueCutoff  = 0.05,
+                readable      = TRUE)
+
+# 3. Visualization
+if (!is.null(ego)) {
+  dotplot(ego, showCategory=15, title="Enriched Biological Processes (12h)")
+} else {
+  print("No significant GO terms found at current cutoff.")
+}
+```
+
+**Exporting results to a file**  
+Here, the results are saved to a file.
+```{r export_result}
+write.csv(sig_genes, file="DESeq2_Results_12h_Significant.csv")
+```
+
+## 6. Biological Interpretation
+**Key Findings:** Based on the top differentially expressed genes (such as ATF4, DDIT3, TRIB3, and HSPA5), the data suggests that FOXO1 inhibition at 12 hours induces a robust Unfolded Protein Response (UPR) and Endoplasmic Reticulum (ER) Stress.
+
+**Relevance:** The study hypothesizes that FOXO1 promotes HIV latency by maintaining a resting state. The inhibition of FOXO1 appears to disrupt cellular homeostasis, triggering stress pathways. This supports the notion that FOXO1 is a critical survival factor for resting CD4+ T cells and its removal forces the cells out of quiescence, potentially reactivating the virus or causing cell death.
+
+## 7. Discussion
+**Limitations:**
+
+Sample Size: The study relies on only 3 donors. While the paired design helps control for inter-individual variability, the small sample size limits the statistical power to detect subtle changes.
+
+Single Timepoint: We have analyzed the 12h dataset only. This snapshot captures the immediate response to the drug but misses later effects (e.g., apoptosis or adaptation) that might be visible at 48 hours.
+
+**Confounders:**
+
+Donor Variability: The heatmap and PCA indicate significant baseline differences between donors. While the statistical model accounts for this, unmeasured variables (e.g., donor age, immune status) could influence the magnitude of the drug response.
+
+**Future Directions:**
+
+Analyze 48h Data: Expanding the analysis to the 48h dataset would allow for a longitudinal comparison to see if the stress response persists.
+
+GSEA: Performing Gene Set Enrichment Analysis (GSEA) on the full ranked list of genes could reveal subtler pathway changes that are missed by standard Over-Representation Analysis (ORA).
+
+## 8. References
+Love, M.I., Huber, W., Anders, S. (2014) Moderated estimation of fold change and dispersion for RNA-seq data with DESeq2. Genome Biology, 15:550. 10.1186/s13059-014-0550-8  
+
+
+
+
+
+
+
+
